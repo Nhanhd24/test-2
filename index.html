@@ -1,0 +1,574 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <title>Recall Runner (Dino Chrome style)</title>
+  <meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1"/>
+  <style>
+    :root { color-scheme: light dark; }
+    html, body {
+      margin: 0; padding: 0; height: 100%; background: #ffffff; font-family: monospace;
+      user-select: none; -webkit-user-select: none; -ms-user-select: none;
+    }
+    .wrap {
+      height: 100%; display: grid; place-items: center; gap: 10px;
+    }
+    canvas {
+      image-rendering: pixelated;
+      border: 2px solid #222;
+      border-radius: 12px;
+      background: #ffffff;
+      max-width: 96vw; height: auto;
+      box-shadow: 0 8px 30px rgba(0,0,0,.15);
+    }
+    .namebar {
+      display: flex; gap: 8px; align-items: center; font-size: 14px;
+      background: #fff; border: 1px solid #222; border-radius: 10px; padding: 6px 10px;
+      box-shadow: 0 4px 16px rgba(0,0,0,.08);
+    }
+    /* Nhãn Player: để ngoài input */
+    .namebar label {
+      font-family: monospace;
+      font-weight: 600;
+      margin-right: 6px;
+      /* tuỳ chỉnh giao diện nếu muốn giống "hộp đen" */
+      background: #333; color: #fff; padding: 6px 10px; border-radius: 8px;
+    }
+    .namebar input {
+      font-family: monospace; font-size: 14px; padding: 6px 8px; border: 1px solid #222; border-radius: 6px;
+      outline: none;
+      min-width: 220px;
+      background: #333; color: #fff;
+    }
+    .namebar small { opacity: .7; margin-left: 8px; }
+    .hidden { display: none; } /* helper để ẩn namebar */
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <!-- Player name input: Player: nằm ngoài input, input để trống -->
+  <div class="namebar" id="namebar">
+    <label for="playerName">Player:</label>
+    <input id="playerName" type="text" value="" placeholder="The name..." maxlength="20" />
+    <small>Press ENTER or SPACE to play</small>
+  </div>
+
+  <canvas id="game" width="960" height="320"></canvas>
+</div>
+
+<script>
+/* ============================================================
+   RECALL RUNNER — Dino Chrome style (Single-file HTML5 Canvas)
+   ============================================================ */
+
+/* ---------------- CONFIG ---------------- */
+const CONFIG = {
+  width: 960,
+  height: 320,
+  groundHeight: 40,
+  gravity: 5000,
+  jumpVelocity: 1100,
+  baseSpeed: 1000,
+  speedIncreaseInterval: 10,
+  speedIncreaseFactor: 1.20,
+  spawnMinSec: 0.95,
+  spawnMaxSec: 1.75,
+  cloudSpawnMin: 0.5,
+  cloudSpawnMax: 3,
+  cloudParallax: 0.35,
+  fadeInMs: 1500,
+  scoreRatePerSec: 6,
+  uiPadding: 14,
+  hiKey: "recall_runner_hi_score_v1",
+
+  // NEW:
+  countdownSec: 3,      // 3..2..1
+  spaceLockMs: 3000,    // lock keys 3s after game over
+  nameFlashMs: 1200     // thời gian hiện "Grecall <name>" và mờ dần
+};
+
+/* ---------------- ASSETS ---------------- */
+const ASSETS = {
+  PLAYER_RUN1: "",
+  PLAYER_RUN2: "",
+  PLAYER_JUMP: "",
+  SKY: "",
+  CLOUD: "",
+  GROUND: "",
+  OBSTACLE_PIPE_LONG: "",
+  OBSTACLE_PIPE_SHORT: "",
+  OBSTACLE_TREE_BIG: "",
+  OBSTACLE_TREE_SMALL: "",
+  SOUND_JUMP: "",
+  SOUND_GAME_OVER: "",
+  SOUND_COUNT: ""
+};
+
+/* ------------- Loaders ------------- */
+function makeImageOrNull(dataUrl) {
+  if (!dataUrl) return null;
+  const img = new Image();
+  img.src = dataUrl;
+  return img;
+}
+function makeAudioOrNull(dataUrl) {
+  if (!dataUrl) return null;
+  const a = new Audio();
+  a.src = dataUrl;
+  a.preload = "auto";
+  return a;
+}
+
+const IMAGES = {
+  playerRun1: makeImageOrNull(ASSETS.PLAYER_RUN1),
+  playerRun2: makeImageOrNull(ASSETS.PLAYER_RUN2),
+  playerJump: makeImageOrNull(ASSETS.PLAYER_JUMP),
+  ground:     makeImageOrNull(ASSETS.GROUND),
+  cloud:      makeImageOrNull(ASSETS.CLOUD),
+  pipeLong:   makeImageOrNull(ASSETS.OBSTACLE_PIPE_LONG),
+  pipeShort:  makeImageOrNull(ASSETS.OBSTACLE_PIPE_SHORT),
+  treeBig:    makeImageOrNull(ASSETS.OBSTACLE_TREE_BIG),
+  treeSmall:  makeImageOrNull(ASSETS.OBSTACLE_TREE_SMALL)
+};
+
+const SOUNDS = {
+  jump: makeAudioOrNull(ASSETS.SOUND_JUMP),
+  gameOver: makeAudioOrNull(ASSETS.SOUND_GAME_OVER),
+  count: makeAudioOrNull(ASSETS.SOUND_COUNT)
+};
+
+/* ----------------- Canvas ----------------- */
+const canvas = document.getElementById("game");
+const ctx = canvas.getContext("2d");
+const DPR = Math.min(window.devicePixelRatio || 1, 2);
+const GROUND_Y = CONFIG.height - CONFIG.groundHeight;
+
+/* --------------------- State --------------------- */
+const STATE = {
+  START: "START",
+  NAME_FLASH: "NAME_FLASH",
+  COUNTDOWN: "COUNTDOWN",
+  RUNNING: "RUNNING",
+  GAME_OVER: "GAME_OVER"
+};
+
+let gameState = STATE.START;
+let lastTime = performance.now();
+
+let speedMult = 1.0;
+let timeRunning = 0;
+let nextSpeedBump = CONFIG.speedIncreaseInterval;
+
+let score = 0;
+
+// HI score handling (per player)
+let playerName = "Player";
+let hiScore = 0;
+
+// Entities
+let player, obstacles, clouds, groundScrollX, spawnTimer, cloudTimer;
+
+/* NEW: timers + flags */
+let spaceLockUntil = 0;
+let countdownStart = 0;
+let lastCountNumber = null;
+let nameFlashStart = 0;
+let greetedOnce = false; // chỉ chào 1 lần duy nhất
+
+/* ----------------- Utils ---------------- */
+function randRange(min, max) { return Math.random() * (max - min) + min; }
+function hiKeyFor(name) { return `${CONFIG.hiKey}:${(name||"Player").trim() || "Player"}`; }
+function loadHiScoreFor(name) { return Number(localStorage.getItem(hiKeyFor(name)) || 0); }
+function saveHiScoreFor(name, value) { try { localStorage.setItem(hiKeyFor(name), String(value)); } catch {} }
+
+/* --------------- Player --------------- */
+class Player {
+  constructor() {
+    this.w = 52; this.h = 56;
+    this.x = 120; this.y = GROUND_Y - this.h;
+    this.vy = 0; this.onGround = true;
+    this.animTimer = 0; this.animInterval = 0.11;
+    this.runFrameToggle = false;
+  }
+  jump() {
+    if (!this.onGround) return;
+    this.onGround = false;
+    this.vy = -CONFIG.jumpVelocity;
+    if (SOUNDS.jump) { try { SOUNDS.jump.currentTime = 0; SOUNDS.jump.play(); } catch {} }
+  }
+  update(dt) {
+    if (!this.onGround) {
+      this.vy += CONFIG.gravity * dt;
+      this.y += this.vy * dt;
+      if (this.y >= GROUND_Y - this.h) {
+        this.y = GROUND_Y - this.h;
+        this.vy = 0; this.onGround = true;
+      }
+    } else {
+      this.animTimer += dt;
+      if (this.animTimer >= this.animInterval) {
+        this.runFrameToggle = !this.runFrameToggle; this.animTimer = 0;
+      }
+    }
+  }
+  draw(ctx) {
+    let img = null;
+    if (!this.onGround) img = IMAGES.playerJump;
+    else img = this.runFrameToggle ? IMAGES.playerRun1 : IMAGES.playerRun2;
+    if (img && img.complete) {
+      ctx.drawImage(img, Math.round(this.x), Math.round(this.y), this.w, this.h);
+    } else {
+      ctx.save();
+      ctx.fillStyle = "#111";
+      ctx.fillRect(Math.round(this.x), Math.round(this.y), this.w, this.h);
+      ctx.fillStyle = "#fff";
+      ctx.fillRect(Math.round(this.x+8), Math.round(this.y+14), this.w-16, 6);
+      ctx.restore();
+    }
+  }
+  getAABB() {
+    const padX = 6, padY = 4;
+    return { x: this.x + padX, y: this.y + padY, w: this.w - padX*2, h: this.h - padY*2 };
+  }
+}
+
+/* ------------------ Obstacles ------------------ */
+const OBSTACLE_TYPES = [
+  { key: "pipeLong",  w: 40, h: 96,  color: "#2b9348" },
+  { key: "pipeShort", w: 40, h: 58,  color: "#55a630" },
+  { key: "treeBig",   w: 34, h: 86,  color: "#386641" },
+  { key: "treeSmall", w: 26, h: 52,  color: "#6a994e" }
+];
+
+class Obstacle {
+  constructor(type, x) {
+    this.type = type; this.w = type.w; this.h = type.h;
+    this.x = x; this.y = GROUND_Y - this.h;
+    this.img = IMAGES[type.key] || null;
+  }
+  update(dt, worldSpeed) { this.x -= worldSpeed * dt; }
+  draw(ctx) {
+    if (this.img && this.img.complete) {
+      ctx.drawImage(this.img, Math.round(this.x), Math.round(this.y), this.w, this.h);
+    } else {
+      ctx.fillStyle = this.type.color;
+      ctx.fillRect(Math.round(this.x), Math.round(this.y), this.w, this.h);
+      ctx.fillStyle = "rgba(0,0,0,0.1)";
+      ctx.fillRect(Math.round(this.x), Math.round(this.y), this.w, 4);
+    }
+  }
+  getAABB() {
+    const padX = 4, padY = 2;
+    return { x: this.x + padX, y: this.y + padY, w: this.w - padX*2, h: this.h - padY*2 };
+  }
+}
+
+/* -------------------- Clouds -------------------- */
+class Cloud {
+  constructor(x) {
+    this.w = 64; this.h = 32; this.x = x;
+    this.y = Math.round(randRange(24, 120)); this.img = IMAGES.cloud;
+  }
+  update(dt, worldSpeed) { this.x -= worldSpeed * CONFIG.cloudParallax * dt; }
+  draw(ctx) {
+    if (this.img && this.img.complete) {
+      ctx.globalAlpha = 0.85; ctx.drawImage(this.img, Math.round(this.x), Math.round(this.y), this.w, this.h); ctx.globalAlpha = 1;
+    } else {
+      ctx.save(); ctx.globalAlpha = 0.6; ctx.fillStyle = "#9bbcf7";
+      ctx.beginPath();
+      ctx.ellipse(this.x+20, this.y+16, 20, 12, 0, 0, Math.PI*2);
+      ctx.ellipse(this.x+36, this.y+14, 18, 10, 0, 0, Math.PI*2);
+      ctx.ellipse(this.x+50, this.y+18, 14, 9, 0, 0, Math.PI*2);
+      ctx.fill(); ctx.restore();
+    }
+  }
+}
+
+/* ------------------- Ground ------------------- */
+let groundPattern = null;
+function drawGround(ctx, scrollX) {
+  const top = GROUND_Y, h = CONFIG.groundHeight;
+  if (IMAGES.ground && IMAGES.ground.complete) {
+    if (!groundPattern) groundPattern = ctx.createPattern(IMAGES.ground, "repeat");
+    ctx.save(); ctx.translate(-(scrollX % IMAGES.ground.width), 0);
+    ctx.fillStyle = groundPattern; ctx.fillRect(0, top, CONFIG.width + IMAGES.ground.width, h); ctx.restore();
+  } else {
+    ctx.fillStyle = "#e6d4a7"; ctx.fillRect(0, top, CONFIG.width, h);
+    ctx.fillStyle = "#cdbb8f";
+    for (let i=0;i<CONFIG.width;i+=20) ctx.fillRect(i - (scrollX % 20), top+Math.floor(h*0.55), 12, 6);
+  }
+}
+
+/* ---------------- Collision ---------------- */
+function overlap(a, b) {
+  return (a.x < b.x + b.w) && (a.x + a.w > b.x) && (a.y < b.y + b.h) && (a.y + a.h > b.y);
+}
+
+/* ----------------- Game Control ----------------- */
+function resetGame() {
+  player = new Player();
+  obstacles = []; clouds = []; groundScrollX = 0;
+  spawnTimer = randRange(CONFIG.spawnMinSec, CONFIG.spawnMaxSec);
+  cloudTimer = randRange(CONFIG.cloudSpawnMin, CONFIG.cloudSpawnMax);
+  score = 0; timeRunning = 0;
+  nextSpeedBump = CONFIG.speedIncreaseInterval; speedMult = 1.0;
+}
+function startNameFlash() {
+  resetGame();
+  nameFlashStart = performance.now();
+  gameState = STATE.NAME_FLASH;
+  lastCountNumber = null;
+}
+function startCountdown() {
+  countdownStart = performance.now();
+  gameState = STATE.COUNTDOWN;
+  lastCountNumber = null;
+}
+function startRunning() { gameState = STATE.RUNNING; }
+function toGameOver() {
+  gameState = STATE.GAME_OVER;
+  if (score > hiScore) { hiScore = score; saveHiScoreFor(playerName, hiScore); }
+  spaceLockUntil = performance.now() + CONFIG.spaceLockMs;
+  if (SOUNDS.gameOver) { try { SOUNDS.gameOver.currentTime = 0; SOUNDS.gameOver.play(); } catch {} }
+}
+
+/* -------------------- Input -------------------- */
+const nameInput = document.getElementById("playerName");
+const namebar = document.getElementById("namebar");
+
+function applyPlayerNameFromInput() {
+  // Lấy tên từ input (nếu bỏ trống -> "Player")
+  playerName = (nameInput.value || "Player").trim() || "Player";
+  hiScore = loadHiScoreFor(playerName);
+}
+nameInput.addEventListener("input", applyPlayerNameFromInput);
+applyPlayerNameFromInput();
+
+/* Ẩn namebar lần đầu khi bắt đầu game */
+function hideNamebar() { namebar.classList.add("hidden"); }
+
+function handleActionKey() {
+  // Khóa phím khi vừa game over
+  if (gameState === STATE.GAME_OVER && performance.now() < spaceLockUntil) return;
+
+  applyPlayerNameFromInput();
+
+  if (gameState === STATE.START) {
+    hideNamebar();
+    if (!greetedOnce) {
+      startNameFlash(); // lượt đầu: chào Grecall <name>
+      greetedOnce = true;
+    } else {
+      startCountdown();
+    }
+  } else if (gameState === STATE.COUNTDOWN) {
+    // ignore
+  } else if (gameState === STATE.RUNNING) {
+    player.jump();
+  } else if (gameState === STATE.GAME_OVER) {
+    resetGame();
+    startCountdown(); // chơi lại: không chào, chỉ countdown
+  }
+}
+
+/* Lắng nghe phím */
+document.addEventListener("keydown", (e) => {
+  if (e.code === "Space" || e.code === "Enter" || e.code === "NumpadEnter") {
+    e.preventDefault();
+    handleActionKey();
+  }
+}, { passive: false });
+
+/* -------------------- Draw UI -------------------- */
+function drawStartScreen(ctx) {
+  ctx.fillStyle = "#ffffff"; ctx.fillRect(0, 0, CONFIG.width, CONFIG.height);
+  ctx.fillStyle = "#111"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.font = "700 28px monospace";
+  ctx.fillText("RECALL RUNNER", CONFIG.width/2, CONFIG.height/2 - 40);
+  ctx.font = "16px monospace";
+  ctx.fillText("Type your name above, then press ENTER to start", CONFIG.width/2, CONFIG.height/2 + 2);
+  ctx.font = "13px monospace";
+  ctx.fillText("SPACE to Jump • Avoid obstacles • Score increases over time", CONFIG.width/2, CONFIG.height/2 + 30);
+  drawScore(ctx);
+}
+
+function drawGameOver(ctx) {
+  drawWorld(ctx, 1);
+  ctx.fillStyle = "rgba(0,0,0,0.45)"; ctx.fillRect(0, 0, CONFIG.width, CONFIG.height);
+
+  ctx.fillStyle = "#fff"; ctx.textAlign = "center"; ctx.textBaseline = "middle";
+  ctx.font = "700 28px monospace";
+  ctx.fillText("GAME OVER", CONFIG.width/2, CONFIG.height/2 - 44);
+
+  ctx.font = "16px monospace";
+  const y0 = CONFIG.height/2 - 8;
+  // HIỆN "Player: <tên>" ở đây (thay đổi so với cũ)
+  ctx.fillText(`Player: ${playerName}`, CONFIG.width/2, y0);
+  ctx.fillText(`Score: ${String(Math.floor(score)).padStart(5,"0")}`, CONFIG.width/2, y0 + 22);
+  ctx.fillText(`Hi Score: ${String(Math.floor(hiScore)).padStart(5,"0")}`, CONFIG.width/2, y0 + 45);
+
+  const remainingMs = Math.max(0, spaceLockUntil - performance.now());
+  const hint = remainingMs > 0
+    ? `SPACE/ENTER re-enabled in ${ (remainingMs/1000).toFixed(1) }s`
+    : "Press SPACE or ENTER to Play Again";
+  ctx.fillText(hint, CONFIG.width/2, y0 + 80);
+
+  drawScore(ctx);
+}
+
+function drawScore(ctx) {
+  const pad = CONFIG.uiPadding;
+  ctx.textAlign = "right"; ctx.textBaseline = "top";
+  ctx.fillStyle = "#111"; ctx.font = "16px monospace";
+  const scoreStr = String(Math.floor(score)).padStart(5, "0");
+  const hiStr = String(Math.floor(hiScore)).padStart(5, "0");
+  ctx.fillText(`SCORE ${scoreStr}   HI ${hiStr}`, CONFIG.width - pad, pad);
+}
+
+/* --------------- World --------------- */
+function drawBackground(ctx, alpha=1) {
+  ctx.save(); ctx.globalAlpha = alpha;
+  ctx.fillStyle = "#e9f2ff"; ctx.fillRect(0, 0, CONFIG.width, CONFIG.height);
+  for (const c of clouds) c.draw(ctx);
+  ctx.restore();
+}
+function drawWorld(ctx, bgAlpha=1) {
+  drawBackground(ctx, bgAlpha);
+  drawGround(ctx, groundScrollX);
+  for (const ob of obstacles) ob.draw(ctx);
+  player.draw(ctx);
+  drawScore(ctx);
+}
+
+/* --------------------- Update --------------------- */
+function update(dt) {
+  const worldSpeed = CONFIG.baseSpeed * speedMult;
+
+  cloudTimer -= dt;
+  if (cloudTimer <= 0) {
+    clouds.push(new Cloud(CONFIG.width + 20));
+    cloudTimer = randRange(CONFIG.cloudSpawnMin, CONFIG.cloudSpawnMax);
+  }
+  for (const c of clouds) c.update(dt, worldSpeed);
+  while (clouds.length && clouds[0].x + clouds[0].w < -20) clouds.shift();
+
+  groundScrollX += worldSpeed * dt;
+
+  player.update(dt);
+
+  spawnTimer -= dt;
+  if (spawnTimer <= 0) {
+    const type = OBSTACLE_TYPES[(Math.random()*OBSTACLE_TYPES.length)|0];
+    const spawnX = CONFIG.width + randRange(0, 40);
+    obstacles.push(new Obstacle(type, spawnX));
+    const baseGap = randRange(CONFIG.spawnMinSec, CONFIG.spawnMaxSec);
+    spawnTimer = baseGap / Math.min(speedMult, 2.5);
+  }
+  for (const ob of obstacles) ob.update(dt, worldSpeed);
+  while (obstacles.length && obstacles[0].x + obstacles[0].w < -40) obstacles.shift();
+
+  const a = player.getAABB();
+  for (const ob of obstacles) {
+    if (overlap(a, ob.getAABB())) { toGameOver(); return; }
+  }
+
+  timeRunning += dt;
+  score += CONFIG.scoreRatePerSec * dt * speedMult;
+
+  if (timeRunning >= nextSpeedBump) {
+    speedMult *= CONFIG.speedIncreaseFactor;
+    nextSpeedBump += CONFIG.speedIncreaseInterval;
+  }
+}
+
+/* -------------------- Main Loop -------------------- */
+function loop(now) {
+  const dt = Math.min((now - lastTime) / 1000, 0.05);
+  lastTime = now;
+
+  if (gameState === STATE.START) {
+    drawStartScreen(ctx);
+
+  } else if (gameState === STATE.NAME_FLASH) {
+    // Hiện "Grecall <name>" và mờ dần (chỉ lần đầu)
+    if (!player) resetGame();
+    drawBackground(ctx, 1);
+    drawGround(ctx, 0);
+    player.draw(ctx);
+
+    const t = (now - nameFlashStart);
+    const p = Math.min(1, t / CONFIG.nameFlashMs);          // 0 -> 1
+    const alpha = 1 - p;                                     // fade out
+
+    ctx.save();
+    ctx.globalAlpha = Math.max(0, alpha);
+    ctx.fillStyle = "#111";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.font = "700 28px monospace";
+    ctx.fillText(`Grecall ${playerName}`, CONFIG.width/2, CONFIG.height/2 - 18);
+    ctx.restore();
+
+    drawScore(ctx);
+
+    if (p >= 1) {
+      startCountdown();
+    }
+
+  } else if (gameState === STATE.COUNTDOWN) {
+    const elapsed = (now - countdownStart) / 1000;
+    const total = CONFIG.countdownSec;
+    const remaining = Math.max(0, total - elapsed);
+    const currentNum = Math.ceil(remaining);
+
+    drawBackground(ctx, 1);
+    drawGround(ctx, 0);
+    if (!player) resetGame();
+    player.draw(ctx);
+
+    if (currentNum > 0) {
+      if (lastCountNumber !== currentNum) {
+        if (SOUNDS.count) { try { SOUNDS.count.currentTime = 0; SOUNDS.count.play(); } catch {} }
+        lastCountNumber = currentNum;
+      }
+      ctx.fillStyle = "rgba(0,0,0,0.75)";
+      ctx.textAlign = "center"; ctx.textBaseline = "middle";
+      ctx.font = "700 68px monospace";
+      ctx.fillText(String(currentNum), CONFIG.width/2, CONFIG.height/2);
+    } else {
+      startRunning();
+    }
+
+    drawScore(ctx);
+
+  } else if (gameState === STATE.RUNNING) {
+    update(dt);
+    drawWorld(ctx, 1);
+
+  } else if (gameState === STATE.GAME_OVER) {
+    drawGameOver(ctx);
+  }
+
+  requestAnimationFrame(loop);
+}
+
+/* -------------------- Bootstrap -------------------- */
+function init() {
+  ctx.imageSmoothingEnabled = false;
+  resetGame();
+  hiScore = loadHiScoreFor(playerName);
+  gameState = STATE.START;
+  lastTime = performance.now();
+
+  // Focus input để người chơi gõ tên ngay
+  setTimeout(() => {
+    const el = document.getElementById("playerName");
+    if (el) el.focus();
+  }, 0);
+
+  requestAnimationFrame(loop);
+}
+init();
+</script>
+</body>
+</html>
